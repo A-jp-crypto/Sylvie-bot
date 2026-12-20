@@ -1,0 +1,66 @@
+# Dependencies
+node_modules/
+package-lock.json
+yarn.lock
+pnpm-lock.yaml
+
+# Environment & secrets
+.env
+.env.local
+.env.*.local
+
+# WhatsApp auth / session (NEVER COMMIT)
+sylvie_auth/
+nicholus_auth/
+*.session
+auth_info/
+
+# Real chat data & state
+chats/
+nicholus_chats/
+moods/
+nicholus_moods/
+threads/
+nicholus_threads/
+chem/
+nicholus_chem/
+schedules/
+nicholus_schedules/
+memories/
+nicholus_memories/
+bodies/
+nicholus_bodies/
+presence/
+nicholus_presence/
+graphs/
+nicholus_graphs/
+contradictions/
+nicholus_contradictions/
+states/
+nicholus_states/
+
+# Targets & user tracking
+targets.txt
+nicholus_targets.txt
+started.json
+nicholus_started.json
+banned.json
+nicholus_banned.json
+
+# Live persona (only self.json.example ships)
+self.json
+self.json.backup
+*.corrupt.*
+
+# Real photos (only folder with .gitkeep ships)
+sylvie_pics/*
+!sylvie_pics/.gitkeep
+nicholus_pics/*
+
+# Flags & temp
+*.flag
+*.log
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db
