@@ -1,0 +1,9 @@
+Sylvie Bot — WhatsApp conversation simulation framework
+
+I built a WhatsApp bot that holds a persona across chats. Canonical self, memory graph, body state, presence, self-check, retry tiers. 4 layers live, 2 planned.
+
+Runs locally. Your own Gemini key. Your own SIM.
+
+Not a real person. Not for fraud. Not for minors.
+
+Free, MIT. The architecture is the product — the memory graph, the self-check, the retry tiers.
