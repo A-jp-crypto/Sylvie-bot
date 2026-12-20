@@ -1,0 +1,27 @@
+{
+  "name": "sylvie-bot",
+  "version": "2.0.0",
+  "description": "WhatsApp conversation simulation framework — mood, memory, body, persona layers",
+  "type": "module",
+  "main": "romancebot20.mjs",
+  "scripts": {
+    "start": "node romancebot20.mjs",
+    "dev": "node --watch romancebot20.mjs"
+  },
+  "keywords": [
+    "whatsapp",
+    "baileys",
+    "chatbot",
+    "simulation",
+    "gemini",
+    "persona"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "^7.0.0-rc.9",
+    "pino": "^9.0.0"
+  }
+}
