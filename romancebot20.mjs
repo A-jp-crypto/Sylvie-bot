@@ -168,6 +168,8 @@ function validateSelf(self) {
   return true
 }
 // TIME — EAT (UTC+3) + holidays
+const EAT_OFFSET_MS = 3 * 60 * 60 * 1000
+function getEATNow() { return new Date(Date.now() + EAT_OFFSET_MS) }
 
 function getEATContext() {
   const EAT_DAYS = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday']
