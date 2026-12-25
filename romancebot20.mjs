@@ -3189,7 +3189,7 @@ reconnectDelay = 0
         if (!text || !text.trim()) continue
 
         console.log(`From ${number}: ${text}`)
-        if (/^code\s*red\b/i.test((text || '').trim())) {
+       if (/^code\s*red\b/i.test((text || '').trim())) {
   const peerJid = cleanNumber(number) === '254736896549'
     ? '254747702995@s.whatsapp.net'
     : '254736896549@s.whatsapp.net'
