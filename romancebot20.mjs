@@ -3199,8 +3199,10 @@ reconnectDelay = 0
     await safeSend(sock, peerJid, { text: 'code red' })
     console.log(`[review-trigger] sent code red to peer`)
   } catch (e) { console.error(`[review-trigger] peer send failed`, e.message) }
+  continue
 
 }
+
 if (await inReviewModeChat(number) && /^done\b/i.test((text || '').trim())) {
   console.log(`[review-done] ${number} — review chat closing`)
   await addMessage(number, 'system', 'REVIEW_CLOSED: review chat ended. Write your lesson.')
