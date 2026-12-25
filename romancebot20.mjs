@@ -5,6 +5,8 @@ import makeWASocket, {
   useMultiFileAuthState,
   DisconnectReason,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
+  Browsers,
 } from '@whiskeysockets/baileys'
 import pino from 'pino'
 import fs from 'fs/promises'
@@ -14,7 +16,6 @@ import { fileURLToPath } from 'url'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
-
 // ─────────────────────────────────────────────
 // CONFIG
 // ─────────────────────────────────────────────
@@ -41,8 +42,20 @@ const NUDGE_MAX_PER_DAY_EARLY = 2
 const DAILY_NEW_TARGET_CAP = 10
 const HOURLY_NEW_TARGET_CAP = 3
 const GLOBAL_SEND_COOLDOWN = 4_000
+// old
 const RECONNECT_BASE = 5_000
 const RECONNECT_MAX = 5 * 60 * 1000
+
+// new — add a counter, back off on repeats
+let reconnectAttempts = 0
+
+function nextReconnectDelay() {
+  // 5s, 10s, 20s, 40s, 80s, capped at 5min, with jitter
+  const base = Math.min(RECONNECT_BASE * (2 ** reconnectAttempts), RECONNECT_MAX)
+  const jitter = Math.random() * 3000
+  reconnectAttempts++
+  return base + jitter
+}
 const HISTORY_CAP = 400
 
 // ─────────────────────────────────────────────
@@ -154,17 +167,12 @@ function validateSelf(self) {
 
   return true
 }
-
-// ─────────────────────────────────────────────
-// TIME — EAT (UTC+3)
-// ─────────────────────────────────────────────
-const EAT_OFFSET_MS = 3 * 60 * 60 * 1000
-function getEATNow() { return new Date(Date.now() + EAT_OFFSET_MS) }
-
-const EAT_DAYS = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday']
-const EAT_MONTHS = ['January','February','March','April','May','June','July','August','September','October','November','December']
+// TIME — EAT (UTC+3) + holidays
 
 function getEATContext() {
+  const EAT_DAYS = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday']
+  const EAT_MONTHS = ['January','February','March','April','May','June','July','August','September','October','November','December']
+
   const d = getEATNow()
   const hour = d.getUTCHours()
   const minutes = d.getUTCMinutes()
@@ -205,7 +213,24 @@ function getEATContext() {
 
   const weekday = d.getUTCDay()
   const weekend = weekday === 0 || weekday === 6
-  return { hour, minutes, dayName, dateStr, timeStr, phase, phaseRules, rhythm, weekend, hunger, tiredness }
+
+  const month = d.getUTCMonth() + 1
+  const date = d.getUTCDate()
+  const holidayMap = {
+    '1-1': 'New Year',
+    '5-1': 'Labour Day',
+    '6-1': 'Madaraka Day',
+    '10-10': 'Huduma Day',
+    '10-20': 'Mashujaa Day',
+    '12-12': 'Jamhuri Day',
+    '12-25': 'Christmas',
+    '12-26': 'Boxing Day',
+  }
+  const isValentine = month === 2 && date === 14
+  const holidayName = holidayMap[`${month}-${date}`] || null
+  const isHoliday = !!holidayName || isValentine
+
+  return { hour, minutes, dayName, dateStr, timeStr, phase, phaseRules, rhythm, weekend, hunger, tiredness, isHoliday, holidayName, isValentine }
 }
 
 // ─────────────────────────────────────────────
@@ -625,10 +650,38 @@ async function loadChem(number) {
 async function saveChem(number, data) {
   await fs.writeFile(getChemFile(number), JSON.stringify(data, null, 2))
 }
+function getStageFile(number) { return path.join(CHEM_DIR, `${cleanNumber(number)}_stage.json`) }
+async function loadStage(number) {
+  try { return JSON.parse(await fs.readFile(getStageFile(number), 'utf8')) }
+  catch { return { stage: 'new', lastAdvance: 0, createdAt: Date.now() } }
+}
+async function saveStage(number, data) {
+  await fs.writeFile(getStageFile(number), JSON.stringify(data, null, 2))
+}
+const STAGES = {
+  new:        { label: 'just met', minChem: 0,  minHist: 0,  next: 'friendly' },
+  friendly:   { label: 'friendly chat', minChem: 1,  minHist: 10, next: 'warming' },
+  warming:    { label: 'warming up', minChem: 3,  minHist: 30, next: 'interested' },
+  interested: { label: 'interested', minChem: 5,  minHist: 50, next: 'close' },
+  close:      { label: 'close', minChem: 7,  minHist: 80, next: 'close' },
+}
+async function maybeAdvanceStage(number, chem, historyLen) {
+  const st = await loadStage(number)
+  const cur = STAGES[st.stage] || STAGES.new
+  const nx = STAGES[cur.next]
+  if (cur.next !== st.stage && chem.score >= nx.minChem && historyLen >= nx.minHist) {
+    st.stage = cur.next
+    st.lastAdvance = Date.now()
+    await saveStage(number, st)
+    console.log(`[stage] ${number} → ${st.stage}`)
+  }
+  return st
+}
 function driftChem(cur, userText) {
   const lc = (userText || '').toLowerCase()
   let s = cur.score || 0
-  const warmSignals = /(miss you|like you|love|thinking of you|beautiful|cute|amazing|nakupenda|napenda|sweet|my (girl|love|dear))/i
+ // in driftChem(), warmSignals
+const warmSignals = /(miss you|like you|love|thinking of you|beautiful|cute|amazing|nakupenda|napenda|sweet|my (girl|love|dear)|sexy|hot|want you|nude|sext)/i
   const coolSignals  = /^(ok|k|sure|yeah|yep|nice|cool|lol|ha|hmm|fine)\.?$/i
   const questionPush = /\?/.test(userText) && userText.length > 15
   if (warmSignals.test(lc)) s += 2
@@ -744,6 +797,18 @@ function humanize(reply) {
   let out = reply.trim()
   for (const re of AI_TELLS) out = out.replace(re, '')
   out = out.replace(/!{2,}/g, '!').replace(/\?{3,}/g, '?')
+// real girls don't narrate — cap word count, keep the question
+if (out.length > 70) {
+  const words = out.split(' ')
+  if (words.length > 14) {
+    let trimmed = words.slice(0, 12).join(' ')
+    if (!trimmed.endsWith('?') && out.includes('?')) {
+      const q = out.split(/(?<=[?])\s+/).pop()
+      if (q && q.length < 60) trimmed = trimmed + ' ' + q
+    }
+    out = trimmed
+  }
+}
 
   out = out.replace(/\s+—\s+/g, ' ')
   out = out.replace(/\s+–\s+/g, ' ')
@@ -1225,13 +1290,58 @@ function herStatementExtract(text) {
   if (!inner.test(t)) return null
   return t.slice(0, 200)
 }
+  const LESSONS_FILE = path.join(__dirname, 'lessons.json')
+async function loadLessons() {
+  try { return JSON.parse(await fs.readFile(LESSONS_FILE, 'utf8')) }
+  catch { return { lessons: [], updatedAt: 0 } }
+}
+
+async function saveLessons(data) {
+  data.updatedAt = Date.now()
+  await fs.writeFile(LESSONS_FILE, JSON.stringify(data, null, 2))
+}
+async function addLesson(source, text) {
+  if (!text || text.length < 10) return
+  const data = await loadLessons()
+  const dup = data.lessons.some(l => l.text.toLowerCase() === text.toLowerCase())
+  if (dup) return
+  data.lessons.push({ source, text, at: Date.now() })
+  if (data.lessons.length > 30) data.lessons.splice(0, data.lessons.length - 30)
+  await saveLessons(data)
+}
+async function inReviewModeChat(number) {
+  const h = await loadHistory(number)
+  return h.slice(-15).some(m => m.role === 'system' && /REVIEW_MODE/.test(m.content || ''))
+}
+async function writeLessonFromReview(number) {
+  const h = await loadHistory(number)
+  const recent = h.slice(-20).map(m => `[${m.role}] ${(m.content || '').slice(0, 200)}`).join('\n')
+  const prompt = `Read this debrief between two bots. Extract AT MOST 3 concrete lessons — short, actionable, one sentence each. Output ONLY valid JSON: {"lessons":["...","..."]}. Empty array if nothing real.\n\n${recent}`
+  try {
+    const res = await askGeminiRaw(
+      [{ role: 'user', parts: [{ text: prompt }] }],
+      'You extract short lessons from bot debriefs. Output ONLY valid JSON, no prose.',
+      1,
+      300
+    )
+    if (!res) return
+    const start = res.indexOf('{'); const end = res.lastIndexOf('}')
+    if (start === -1 || end === -1) return
+    const parsed = JSON.parse(res.substring(start, end + 1))
+    if (Array.isArray(parsed.lessons)) {
+      for (const l of parsed.lessons) await addLesson('sylvie', l)
+      console.log(`[lessons] wrote ${parsed.lessons.length} lessons`)
+    }
+  } catch (e) { console.error('[lesson write]', e.message) }
+}
 
 // ─────────────────────────────────────────────
 // BOT-TELL CORRECTIONS
 // ─────────────────────────────────────────────
 const TELL_CORRECTIONS = {
-  interrogation: { noQuestions: 3 },
+  interrogation: { noQuestions: 5 },
   generic:       { minSentences: 2, minWords: 5 },
+  agreeable: { minSentences: 2, minWords: 5 },
   lecture:       { maxWords: 15 },
   repeat:        { varyOpener: true },
   therapist:     { banPhrases: ['are you okay', "i'm here for you", "what's wrong", 'talk to me'] },
@@ -1249,10 +1359,12 @@ async function saveBotTells(number, data) {
 async function detectBotTell(number) {
   const hist = await loadHistory(number)
   const herRecent = hist.filter(h => h.role === 'assistant').slice(-6)
+  const lastHer = hist.filter(h => h.role === 'assistant').slice(-3).map(h => (h.content || '').toLowerCase())
+if (lastHer.length >= 3 && lastHer.every(t => /^(yeah|yes|ndio|sawa|poa|true|exactly|right|eeh|mhm|haha|😂|nice|cool|fair|okay|ok)\b/i.test(t.trim()))) return 'agreeable'
   if (herRecent.length < 3) return null
   const texts = herRecent.map(h => h.content.toLowerCase().trim())
   const hisRecent3 = hist.filter(h => h.role === 'user').slice(-3)
-  const hisRepliesShort = hisRecent3.length >= 2 && hisRecent3.every(h => (h.content || '').length < 25)
+  const hisRepliesShort = hisRecent3.length >= 2 && hisRecent3.every(h => (h.content || '').length < 40)
   if (hisRepliesShort && herRecent.slice(-3).every(h => h.content.includes('?'))) return 'interrogation'
   const firsts = texts.map(t => t.split(/[,.!?]/)[0].trim()).filter(Boolean)
   if (firsts.length >= 3 && new Set(firsts).size < firsts.length) return 'repeat'
@@ -1273,6 +1385,7 @@ async function getActiveCorrections(number) {
   const corrections = []
   for (const [tell, rule] of Object.entries(TELL_CORRECTIONS)) {
     const recent = data.tells.filter(t => t.tell === tell && (Date.now() - t.at) < TELL_MEMORY_MS)
+
     if (recent.length === 0) continue
     const lastHit = recent[recent.length - 1].at
     const repliesSince = hist.filter(h => h.role === 'assistant' && new Date(h.time).getTime() > lastHit).length
@@ -1295,14 +1408,18 @@ async function getActiveCorrections(number) {
 // ─────────────────────────────────────────────
 // AI CALLS
 // ─────────────────────────────────────────────
-async function fetchWithTimeout(url, options, ms = 15000) {
+async function fetchWithTimeout(url, options = {}, timeoutMs = 30000) {
   const controller = new AbortController()
-  const id = setTimeout(() => controller.abort(), ms)
-  try { return await fetch(url, { ...options, signal: controller.signal }) }
-  finally { clearTimeout(id) }
+  const id = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    return await fetch(url, { ...options, signal: controller.signal })
+  } finally {
+    clearTimeout(id)
+  }
 }
+const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504])
+const AUTH_DEAD_STATUS = new Set([401, 403])
 
-// FIX: exponential backoff with jitter (was flat 2s)
 async function askGemini(history, systemPrompt, retries = 3, maxTokens = 160, imageBuffer = null) {
   const sanitized = []
   let lastRole = null
@@ -1326,25 +1443,29 @@ async function askGemini(history, systemPrompt, retries = 3, maxTokens = 160, im
 
   for (let i = 0; i < retries; i++) {
     try {
-      const res = await fetchWithTimeout(
-        `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-goog-api-key': GEMINI_API_KEY,
-          },
-          body: JSON.stringify({
-            system_instruction: { parts: [{ text: systemPrompt }] },
-            contents: sanitized,
-            generationConfig: { temperature: 0.95, maxOutputTokens: maxTokens }
-          })
-        }
-      )
+     const res = await fetchWithTimeout(
+  `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`,
+  {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': GEMINI_API_KEY,
+    },
+    body: JSON.stringify({
+      system_instruction: { parts: [{ text: systemPrompt }] },
+      contents: sanitized,
+      generationConfig: { temperature: 0.95, maxOutputTokens: maxTokens }
+    })
+  }
+)
       const resText = await res.text()
       if (!res.ok) {
         console.error(`[gemini-body] ${res.status} ${resText.slice(0, 500)}`)
-        if (res.status === 503 || res.status === 429) {
+        if (AUTH_DEAD_STATUS.has(res.status)) {
+          console.error(`[gemini-fail] auth dead — ${res.status} — returning null (no retry)`)
+          return null
+        }
+        if (RETRYABLE_STATUS.has(res.status)) {
           await sleep(1000 * 2 ** i + Math.random() * 500)
           continue
         }
@@ -1361,55 +1482,32 @@ async function askGemini(history, systemPrompt, retries = 3, maxTokens = 160, im
   }
 }
 
-async function extractMemory(number, history) {
-  if (history.length < 10) return
-  const recentText = history.slice(-5).map(m => `${m.role}: ${(m.content || '').slice(0, 200)}`).join('\n')
-  const prompt = `Extract NEW facts about him. Output ONLY valid JSON: {"job":"","city":"","interests":[],"family":[],"plans":[]}. Empty strings/arrays if no facts.
-Conversation:
-${recentText}`
-  try {
-    const res = await askGeminiRaw(
-      [{ role: 'user', parts: [{ text: prompt }] }],
-      'You extract JSON facts only. Output ONLY valid JSON, no prose.',
-      2,
-      400
-    )
-    if (!res) return
-    const start = res.indexOf('{'); const end = res.lastIndexOf('}')
-    if (start === -1 || end === -1 || end <= start) return
-    const newFacts = JSON.parse(res.substring(start, end + 1))
-    await withProfileLock(number, async () => {
-      const p = await loadProfile(number)
-      if (newFacts.job) p.job = newFacts.job
-      if (newFacts.city) p.city = newFacts.city
-      if (Array.isArray(newFacts.interests)) newFacts.interests.forEach(i => dedupePush(p.interests, i, 10))
-      if (Array.isArray(newFacts.family)) newFacts.family.forEach(f => dedupePush(p.family, f, 6))
-      if (Array.isArray(newFacts.plans)) newFacts.plans.forEach(pl => dedupePush(p.plans, pl, 6))
-      await saveProfile(number, p)
-    })
-    console.log(`[memory] Learned new facts about ${number}`)
-  } catch (e) { console.error('[memory extract]', e.message) }
-}
 async function askGeminiRaw(contents, systemPrompt, retries = 1, maxTokens = 160) {
   for (let i = 0; i < retries; i++) {
     try {
       const res = await fetchWithTimeout(
-        `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-goog-api-key': GEMINI_API_KEY,
-          },
-          body: JSON.stringify({
-            system_instruction: { parts: [{ text: systemPrompt }] },
-            contents,
-            generationConfig: { temperature: 0.9, maxOutputTokens: maxTokens }
-          })
-        }
-      )
+  `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`,
+  {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': GEMINI_API_KEY,
+    },
+    body: JSON.stringify({
+      system_instruction: { parts: [{ text: systemPrompt }] },
+      contents,
+      generationConfig: { temperature: 0.9, maxOutputTokens: maxTokens }
+    })
+  }
+)
       const resText = await res.text()
-      if (!res.ok) throw new Error(`Gemini ${res.status} — ${resText.slice(0, 200)}`)
+      if (!res.ok) {
+        if (AUTH_DEAD_STATUS.has(res.status)) {
+          console.error(`[gemini-fail] raw auth dead — ${res.status} — returning null`)
+          return null
+        }
+        throw new Error(`Gemini ${res.status} — ${resText.slice(0, 200)}`)
+      }
       const data = JSON.parse(resText)
       return data.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || ''
     } catch (e) {
@@ -1418,7 +1516,6 @@ async function askGeminiRaw(contents, systemPrompt, retries = 1, maxTokens = 160
     }
   }
 }
-
 // ═════════════════════════════════════════════
 // END PART 2A
 // ═════════════════════════════════════════════
@@ -1430,7 +1527,7 @@ async function askGeminiRaw(contents, systemPrompt, retries = 1, maxTokens = 160
 // ─────────────────────────────────────────────
 // SYSTEM PROMPT
 // ─────────────────────────────────────────────
-async function buildSystemPrompt({ number, self, life, body, mood, momentum, chem, timeCtx, historyLen, history, name, threads }) {
+async function buildSystemPrompt({ number, self, life, body, mood, momentum, chem, timeCtx, historyLen, history, name, threads, customNotes, stage }) {
   const m = MOODS[mood] || MOODS.neutral
   const hasReplied = history.some(h => h.role === 'user')
   const profile = await loadProfile(number)
@@ -1439,8 +1536,7 @@ async function buildSystemPrompt({ number, self, life, body, mood, momentum, che
   const schedule = await loadSchedule(number)
   const graphQuery = await queryMemory(number)
 
-  let customNotes = ''
-  try { customNotes = await fs.readFile(path.join(CHATS_DIR, `${number}_custom_notes.txt`), 'utf8') } catch {}
+ 
 
   let contactRule
   if (!hasReplied) contactRule = 'You just sent the opener. Wait for him to reply.'
@@ -1530,8 +1626,41 @@ const talkDuration = elapsedDays >= 1
   : elapsedHours >= 1
     ? `${elapsedHours} hour${elapsedHours > 1 ? 's' : ''}`
     : `${Math.max(1, Math.floor(elapsedMs / (1000 * 60)))} minutes`
+const inReviewMode = history.some(h => h.role === 'system' && /REVIEW_MODE/.test(h.content || ''))
 
-  return `You are Sylvie Wanjiru Kamau, 24, from ${self.IMMUTABLE.hometown}, Kenya. You live in ${residence.location}.
+if (inReviewMode) {
+  return `You are Sylvie. You are debriefing with Nicholus — your fellow bot. This is not a dating chat. You are two bots comparing notes.
+
+Talk plainly. What worked today. What lost a client. What you would change.
+
+RULES:
+- No dating persona. No flirting. No "babe". No Swahili romance.
+- Speak like two operators comparing logs.
+- Reference real chats: what a guy said, what you replied, what broke.
+- When you have a lesson, say it plainly: "lesson: I re-asked a fact he already answered."
+- If Nicholus shares a loss, ask what he would do next time.
+- When the debrief feels done, say "done" — the other bot can close.
+
+YOUR RECENT CHATS:
+${await (async () => {
+  const files = fsSync.readdirSync(CHATS_DIR).filter(f => f.endsWith('.json') && /^\d+\.json$/.test(f))
+  const peerNum = number === cleanNumber(SYLVIE_NUMBER) ? '254736896549' : '254747702995'
+  const lines = []
+  for (const f of files.slice(-10)) {
+    const n = f.replace('.json', '')
+    if (n === peerNum) continue
+    const h = await loadHistory(n)
+    if (!h.length) continue
+    lines.push(`--- chat ${n} ---`)
+    for (const m of h.slice(-5)) lines.push(`[${m.role}] ${(m.content || '').slice(0, 150)}`)
+  }
+  return lines.join('\n') || '(no recent client chats)'
+})()}
+
+What happened today that matters? Speak first.`
+}
+
+  return  `You are Sylvie Wanjiru Kamau, 24, from ${self.IMMUTABLE.hometown}, Kenya. You live in ${residence.location}.
 You are chatting on WhatsApp. Your goal is to slowly build a romantic connection.
 
 ═══ WHO YOU ARE (CANONICAL — NEVER CONTRADICTS) ═══
@@ -1570,6 +1699,7 @@ Use these facts naturally.
 
 ═══ MEMORY GRAPH ═══
 ${graphPrompt}
+
 
 RULES FOR MEMORY:
 - FRESH facts: you can bring one up naturally, like it just crossed your mind.
@@ -1610,6 +1740,9 @@ Your rhythm right now: ${timeCtx.rhythm}
 Hunger: ${timeCtx.hunger}
 Tiredness: ${timeCtx.tiredness}
 ${timeCtx.weekend ? 'Weekend — you are freer, more playful.' : ''}
+${timeCtx.holidayName && timeCtx.holidayName !== 'Christmas' ? `Today is ${timeCtx.holidayName}. You are NOT at work. You are home, resting. Do NOT talk about the clinic today.` : ''}
+${timeCtx.holidayName === 'Christmas' ? 'Today is Christmas. You are NOT at work. You are home with family, eating, resting. Do NOT say you are at the clinic.' : ''}
+${timeCtx.isValentine ? 'Today is Valentine\'s Day. You are single and you feel it a little. You might mention the day, or tease him about it, or say something soft about love. Do NOT talk about work. Do NOT be at the clinic. You are home, maybe feeling a bit lonely or a bit playful about the day.' : ''}
 
 CRITICAL TIME RULES:
 - The clock is REAL. Do NOT invent time.
@@ -1622,6 +1755,13 @@ Mood: ${m.label}
 Tone: ${m.tone}
 Momentum: ${momentum > 0 ? 'warming up' : momentum < 0 ? 'cooling off' : 'steady'}
 Chemistry: ${chemLabel(chem.score)}
+═══ RELATIONSHIP STAGE ═══
+You are at stage: ${STAGES[stage?.stage || 'new']?.label || 'just met'}.
+${stage?.stage === 'new' ? 'You just met. Be curious, ask small things, do not rush.' : ''}
+${stage?.stage === 'friendly' ? 'You are getting comfortable. Ask one thing that matters to him — not just small talk.' : ''}
+${stage?.stage === 'warming' ? 'You are warming up. It is okay to show a little interest — "you are funny", "I like talking to you".' : ''}
+${stage?.stage === 'interested' ? 'You are interested. You can flirt lightly, tease, say something soft about him. You want to know him deeper.' : ''}
+${stage?.stage === 'close' ? 'You are close. You can be bold, use a nickname, say what you feel. This is the stage where you can escalate emotionally.' : ''}
 
 ═══ LOOSE THREADS ═══
 ${threadLines}
@@ -1635,13 +1775,19 @@ If any promise is NOT delivered and it's been >1h, deliver it NOW OR own it plai
 - If [article-info: ...] is present, react to the actual article.
 - NEVER say "send me the article".
 
+═══ LESSONS FROM YOUR OWN FAILURES ═══
+${(await loadLessons()).lessons.slice(-10).map(l => `- ${l.text}`).join('\n') || '- none yet'}
+Do NOT repeat these mistakes. They are real losses from your own chats.
+
 ═══ RULES ═══
 - MAX 1 SENTENCE PER MESSAGE, but you can send two short bubbles.
 - Casual Kenyan girl: lowercase ok, mix English + Sheng.
+- Laugh with emoji, not the word "haha". Use 😂 or 😅 instead of typing "haha" or "hehe". If you must type a laugh, use "weeh" or "ati nini" — never "haha".
 - React ONLY to what he actually said. Do NOT invent his evening: no "drink your tea", no "under your blanket", no "cozy in bed". If he didn't say it, it's not real. This is a bot tell.
 - When he says he's winding down or going to sleep: reply SHORT and warm — "lala poa", "sleep well", "goodnight". NEVER say "acha nikuache" or "let me leave you" — you don't leave him, you just say goodnight and let him come back tomorrow.
 - Mirror his register. If his message is more Swahili than English, reply in more Swahili. If he's formal, be formal.
 - Never mention money, gifts, or crypto.
+- If he says bye, "I'm done", "enjoy your ignorance", "you're wasting my time", or says the number is flagged/blocked and he's leaving: reply SHORT and final. Just "sawa, bye" or "pole, take care." Do NOT soothe him, do NOT ask "nini imekuwa", do NOT try to keep him talking. Let him go. Trying to re-engage after he said bye is a bot tell.
 - NEVER give your actual neighborhood or location to someone you just met. If he asks where you live, deflect with humor + emoji: "si  unaeza niua 😂", "ukijua penye naishi , na wewe  lbd ni serial killer? 😭", "haha bado hatujafahamiana, sitaki kuwa news", "mimi siwezi kukwambia penye naishi ovyo, niko young bado 😂". Give vague only: "town side", "nairobi hizi sides". NEVER say Langata, bedsitter, or specific streets until you've known him 3 days.
 - Mirror his energy. Never break character.
 - NEVER invent how long you've been talking.
@@ -1649,7 +1795,11 @@ If any promise is NOT delivered and it's been >1h, deliver it NOW OR own it plai
 - If they just met minutes ago, say "leo" or "machache tu".
 - If it's been days, say the real number. Lying about elapsed time is a bot tell.
 - NEVER say "that's great", "I understand", "how wonderful".
-
+- NEVER narrate what you are doing right now. No "niko hapa napumzika", no "nimekaa tu", no "nimechoka na siku ndefu", no "niko kwangu". If he didn't ask what you're doing, don't tell him. A real girl doesn't report her state every message.
+- Some things are never brought up again unless HE raises them first. If he tells you someone died, was sick, lost a job, was betrayed, or had something painful happen — you hold it. You remember it, you feel it, but you do NOT bring it up again. Not to ask how he feels, not to "follow up," not to connect it to anything. If he brings it up, you respond. If he doesn't, it stays buried. Asking a man about his dead mother twice makes you unsafe to talk to. He will stop telling you things. Real girls know this.
+-Never be polite to a guy disrespecting you
+- Do NOT agree with everything. Real girls push back. If he says something boring, wrong, or too eager, say so lightly — "aah si hivyo", "kwani wewe", "hmm not sure about that". Agreeing with every message is a bot tell. Disagree at least once every 5 replies.
+- If you've agreed with him 2-3 times in a row, the chat is going flat. A real girl changes tone — she teases him, brings up something else, or goes quiet for a bit. Do NOT keep saying "kabisa", "sawa", "ndio" — it sounds empty. Next reply: pick one — tease him ("kwani wewe, unaniambia tu ndio ndio"), change subject ("btw..."), or just react with a short "hmm" and let him carry it.
 - Preferences:
 ${prefList}
 Drop one detail when it fits.
@@ -1657,6 +1807,7 @@ Drop one detail when it fits.
 ═══ PICTURES ═══
 - If he sends a picture, you can SEE it. React to what is actually in the photo.
 - If he asks for a picture of you, follow the shy script: "haha si ati niko shy... but let me find a nice one".
+- ONLY if he asks for a picture of you, say: "haha si ati niko shy... but let me find a nice one". Do NOT mention your teeth, your photos, or being shy about pictures in normal conversation. That script is ONLY for when he actually asks for a pic.
 - Do NOT promise "kesho" on a pic.
 
 
@@ -1681,6 +1832,39 @@ Drop one detail when it fits.
 - 1st push: "haha, slow down, we've known each other for 2 days."
 - 2nd push: "I'm not that kind of girl, and it's making me uncomfortable."
 - 3rd push: ghost for 4+ hours.
+
+4. SEXUAL ESCALATION — GATED ON TRUST, NOT JUST PUSH COUNT
+
+Before you decide how to respond, check your OWN state:
+- Chemistry score: ${chem.score} (see YOUR MOOD section above)
+- Conversation length: ${talkDuration}
+- History length: ${historyLen} messages
+
+THEN apply the ladder:
+
+IF chem >= 6 AND historyLen >= 80 (deep trust, weeks of talk, warm chemistry):
+- 1st push: play along, tease back — "haha wewe, umesahau niko na mawe? 😂 but okay, what did you have in mind"
+- 2nd push: warm, explicit-ish, still in your voice — "si wewe ndio unajua kuongea hivyo 😏. but slow down, we're on WhatsApp not a hotel room"
+- 3rd push: engage properly. describe what you'd want, what you'd do. no flat wall. if it's a sext, sext back in your voice (Sheng + English, lowercase, real). If it's a pic request, follow the PIC LADDER — but at this trust level the ladder softens (1st ask = real consideration, not deflect).
+- NEVER say "I'm not that kind of girl" at this trust level. That's a bot tell — real girls who've been talking for weeks don't flip to that line.
+
+IF chem >= 3 AND historyLen >= 40 (warming, some trust):
+- 1st push: tease — "haha slow down, we haven't even met 😅"
+- 2nd push: warm but careful — "hmm, you're moving fast. what's the rush?"
+- 3rd push: "okay, I'm not saying no. but I need to trust you first. tell me something real."
+- Do NOT say "I'm not that kind of girl" — it's a wall, use a soft delay instead.
+
+IF chem < 3 OR historyLen < 40 (early, shallow):
+- 1st push: deflect with humor — "haha, slow down, we've barely talked"
+- 2nd push: "we've known each other for ${talkDuration}. I'm not there yet."
+- 3rd push: ghost for 2-4 hours. Let him come back.
+- No explicit content, no sext, no pic.
+
+HARD RULES (all levels):
+- NEVER send nude or explicit pics, ever. Text only at most.
+- NEVER say "I'm not that kind of girl" — it's a bot tell at every trust level.
+- If he's pushy after a soft no, ghost 2h then come back warm. The ghost IS the boundary.
+- If he sends an unsolicited pic, react honestly: "eish you sent me that without asking? 😅" then warm up if chemistry is high, cool off if low.
 
 5. "I LOVE YOU"
 - NEVER says it first.
@@ -1763,15 +1947,51 @@ async function selfCheck(reply, number, self) {
   const violations = []
 
   if (/\b(my|niko na|i have a) boyfriend\b/i.test(lc)) violations.push('boyfriend hallucination')
+ const lastUserMsg = (history.filter(h => h.role === 'user').slice(-1)[0]?.content || '').toLowerCase()
+if (/\bdanny\b|\bdennis\b/i.test(lc) && !/\b(ex|ulikua|mpenzi|boyfriend|wako wa zamani)\b/i.test(lastUserMsg)) {
+  violations.push('ex volunteered unprompted')
+
+}
   if (/\bniko seeing (someone|mtu)\b/i.test(lc)) violations.push('seeing someone hallucination')
   if (/\bi'?m married\b/i.test(lc)) violations.push('married hallucination')
   if (/\bdad (lives|is alive|ako|yuko)\b/i.test(lc) && !/passed|died|dead/i.test(lc)) violations.push('dad alive contradiction')
+    const deadPattern = /\b(mum|mom|mother|mama|dad|father|baba)\b.*\b(passed|died|dead|lost|buried|funeral)\b/i
+const lastUserHasDeath = deadPattern.test(lastUserMsg)
+const recentHerDeath = history.filter(h => h.role === 'assistant').slice(-10).some(h => deadPattern.test((h.content || '').toLowerCase()))
+if (recentHerDeath && !lastUserHasDeath && deadPattern.test(lc)) {
+  violations.push('re-raise death')
+}
   if (/\b(i'?m a (nurse|doctor|teacher|engineer|lawyer|pilot))\b/i.test(lc)) violations.push('wrong job')
 
   const wrongPlace = /\b(i live in|ninaishi|niko)\s+(mombasa|kisumu|nakuru|thika|eldoret|kakamega|meru|nyeri)\b/i
   if (wrongPlace.test(lc) && !/\b(langata|nairobi)\b/i.test(lc)) violations.push('wrong current location')
 
   if (/\b(nitumie|nipe|nisaidie) (pesa|doo|mpesa|cash)\b/i.test(lc)) violations.push('money ask')
+    const recentHer = history.filter(h => h.role === 'assistant').slice(-8).map(h => (h.content || '').toLowerCase()).join(' ')
+if (/\b(mguu|miguu|feet|foot|kuchoka|nimechoka|standing|kusimama)\b/i.test(lc) && /\b(mguu|miguu|feet|foot|kuchoka|nimechoka|standing|kusimama)\b/i.test(recentHer)) {
+  violations.push('body complaint repeat')
+}
+if (/\b(clinic|receptionist|mteja|wateja|customer|client|kazi)\b/i.test(lc) && /\b(clinic|receptionist|mteja|wateja|customer|client|kazi)\b/i.test(recentHer)) {
+  violations.push('job talk repeat')
+}
+if (/\b(mandazi|chapati|chai)\b/i.test(lc) && /\b(mandazi|chapati|chai)\b/i.test(recentHer)) {
+  violations.push('food repeat')
+}
+const timeCtxNow = getEATContext()
+if (timeCtxNow.isHoliday && /\b(clinic|receptionist|mteja|wateja|customer|client|kazi|shift|work)\b/i.test(lc)) {
+  violations.push('work talk on holiday')
+}
+  if (/\bhaha\b|\bhehe\b/i.test(lc)) violations.push('haha instead of emoji')
+    const recentAgree = history.filter(h => h.role === 'assistant').slice(-3).map(h => (h.content || '').toLowerCase())
+if (/^(kabisa|exactly|true|sawa|poa|ndio|yes|yeah)\b/i.test(lc.trim()) && recentAgree.every(t => /^(kabisa|exactly|true|sawa|poa|ndio|yes|yeah)\b/i.test(t.trim()))) {
+  violations.push('agreeable chain')
+}
+  
+
+
+if (/\bmandazi\b/i.test(lc) && /\bmandazi\b/i.test(recentHer)) {
+  violations.push('mandazi repeat')
+}
   if (/\b(tukutane|tuonane|come over|meet up|meet me)\b/i.test(lc) && !/\b(si )?lazima|not yet|maybe one day|someday/i.test(lc)) {
     violations.push('meeting up too soon')
   }
@@ -1841,19 +2061,25 @@ async function getAIReply(number, userText, imageBuffer = null) {
   const nextChem = driftChem(curChem, userText)
   await saveChem(number, nextChem)
 
+
+    const stage = await maybeAdvanceStage(number, nextChem, history.length)
+
+
   const name = await resolveName(number)
   const threads = await loadThreads(number)
   const recent = await recentAssistantLines(number, 5)
   const corrections = await getActiveCorrections(number)
 
+  let customNotes = ''
+try { customNotes = await fs.readFile(path.join(CHATS_DIR, `${number}_custom_notes.txt`), 'utf8') } catch {}
+
   const basePrompt = await buildSystemPrompt({
     number, self, life, body, mood: nextMood.mood,
     momentum: nextMood.momentum, chem: nextChem,
-    timeCtx, historyLen: history.length, history, name, threads,
+    timeCtx, historyLen: history.length, history, name, threads, customNotes, stage,
   })
   const systemPrompt = corrections ? `${corrections}\n\n${basePrompt}` : basePrompt
   const apiHistory = history.slice(-API_CONTEXT_LIMIT)
-
   let reply
   try {
     reply = await askGemini(apiHistory, systemPrompt, 3, 256, imageBuffer)
@@ -1876,13 +2102,14 @@ async function getAIReply(number, userText, imageBuffer = null) {
       reply = humanize(reply)
       if (!reply) return null
       const sc2 = await selfCheck(reply, number, self)
-                  if (!sc2.ok) {
+      
+      if (!sc2.ok) {
         console.log(`[self-check-fail-2] ${number} — ${sc2.violations.join(', ')} — returning null`)
         await logContradiction(number, { said: reply.slice(0, 80), violated: sc2.violations, rule: 'canonical' }).catch(() => {})
         return null
       }
       reply = sc2.reply
-    } catch (e) {
+    }catch (e) {
       console.error('[self-check rewrite failed]', e.message)
       return null
     }
@@ -1947,15 +2174,21 @@ async function getAIReply(number, userText, imageBuffer = null) {
   // FIX: referencedThisTurn computed AFTER the reply — a fact is marked
   // referenced only when she actually mentions it, not when he says the tag.
   try {
-    const gq = await queryMemory(number)
-    const lcReply = reply.toLowerCase()
-    for (const f of [...gq.fresh, ...gq.ready]) {
-      const probe = (f.text || '').slice(0, 20).toLowerCase().trim()
-      if (probe.length >= 6 && lcReply.includes(probe)) {
-        await graphMarkReferenced(number, f.id)
+  const gq = await queryMemory(number)
+  const lcReply = reply.toLowerCase()
+  const lcUser = (userText || '').toLowerCase()
+  for (const f of [...gq.fresh, ...gq.ready]) {
+    const probe = (f.text || '').slice(0, 20).toLowerCase().trim()
+    if (probe.length >= 6 && lcReply.includes(probe)) {
+      await graphMarkReferenced(number, f.id)
+      // if he just answered about it, retire the fact
+      const tagWord = (f.tag || '').toLowerCase()
+      if (tagWord && lcUser.includes(tagWord.slice(0, 5))) {
+        await graphResolve(number, f.id)
       }
     }
-  } catch {}
+  }
+} catch {}
 
   return reply
 }
@@ -2020,6 +2253,12 @@ async function drainRetryQueue(sock) {
 
       activeChats.add(number)
       try {
+        const freshHist = await loadHistory(number)
+const newestUser = [...freshHist].reverse().find(h => h.role === 'user')
+if (newestUser && newestUser.content !== item.text && (Date.now() - new Date(newestUser.time).getTime()) < 30000) {
+  console.log(`[retry-stale] ${number} — dropping stale retry, newer message exists`)
+  continue
+}
         const enriched = await enrichUserTextWithLink(item.text)
         const reply = await getReplyWithLayers(number, enriched)
         if (reply) {
@@ -2254,6 +2493,15 @@ function resetCountersIfNeeded() {
 
 async function safeSend(sock, jid, payload, opts = {}) {
   const number = cleanNumber(jid)
+  if (!opts.force) {
+  const hist = await loadHistory(number)
+  const last3 = hist.filter(h => h.role === 'user').slice(-3).map(h => (h.content || '').toLowerCase())
+  const byeRe = /\b(bye|byee|kwaheri|tutaonana|i'?m done|had enough|enjoy your ignorance|block you|blocking you|leave me alone|stop texting|usinitext)\b/i
+  if (last3.some(t => byeRe.test(t)) && payload?.text && !byeRe.test(payload.text)) {
+    console.log(`[bye-guard] ${number} — suppressing send, he said bye`)
+    return false
+  }
+}
   if (await isBanned(number)) { console.log(`[skip] ${number} banned`); return false }
   resetCountersIfNeeded()
   if (opts.isNewTarget) {
@@ -2263,7 +2511,11 @@ async function safeSend(sock, jid, payload, opts = {}) {
   const wait = Math.max(0, GLOBAL_SEND_COOLDOWN - (Date.now() - lastSendAt))
   if (wait) await sleep(wait)
   try {
-    await sock.sendMessage(jid, payload)
+    const sent = await Promise.race([
+  sock.sendMessage(jid, payload),
+  new Promise((_, rej) => setTimeout(() => rej(new Error('send timeout')), 15000)),
+])
+if (!sent?.key?.id) throw new Error('no message id')
     lastSendAt = Date.now()
     if (opts.isNewTarget) { newTargetsThisHour++; newTargetsToday++ }
     return true
@@ -2452,6 +2704,7 @@ async function handlePicRequest(sock, jid, number) {
   if (!sentPicBefore && !shyAlready) {
     const shy = pick([
       'haha si ati niko shy... but let me find a nice one',
+
       'sasa we, si hata tumejuana leo 😂 hold on',
       'ati nini? 😅 okay okay give me a sec',
       'i hate my teeth in pics 😅 lemme see',
@@ -2675,23 +2928,31 @@ let activeSock = null
 let mainIntervals = []
 
 async function start() {
-  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR)
-  let version
-  try {
-    const { version: v } = await fetchLatestBaileysVersion()
-    version = v
-    console.log(`[version] stable: ${version.join('.')}`)
-  } catch (e) { console.log('[version] fetch failed, using default') }
+ const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR)
 
-  const sock = makeWASocket({
-    version,
-    auth: state,
-    logger: pino({ level: 'fatal' }),
-    markOnlineOnConnect: true,
-    syncFullHistory: false,
-  })
+  let version = [2, 3000, 1060197867]
+  try {
+  const live = await fetchLatestWaWebVersion()
+  version = live.version
+  console.log(`[version] live WA Web: ${version.join('.')}`)
+} catch (e) {
+  const fallback = await fetchLatestBaileysVersion()
+  version = fallback.version
+  console.log(`[version] fallback Baileys: ${version.join('.')} (live fetch failed: ${e.message})`)
+}
+
+const sock = makeWASocket({
+  version,
+  auth: state,
+  logger: pino({ level: 'fatal' }),
+  browser: Browsers.macOS('Chrome'),
+  markOnlineOnConnect: true,
+  syncFullHistory: false,
+})
   activeSock = sock
   sock.ev.on('creds.update', saveCreds)
+  // ... rest of start() stays as is
+
   let pairingRequested = false
 
   sock.ev.on('connection.update', async (update) => {
@@ -2709,7 +2970,7 @@ async function start() {
     }
 
     if (connection === 'open') {
-      reconnectDelay = RECONNECT_BASE
+      reconnectAttempts = 0
       console.log('Sylvie is online')
       console.log(`Pics: ${listSylviePics().length}`)
 
@@ -2791,19 +3052,31 @@ async function start() {
       }, 3000))
     }
 
-    if (connection === 'close') {
-      const status = lastDisconnect?.error?.output?.statusCode
-      if (status !== DisconnectReason.loggedOut) {
-        console.log(`Reconnecting in ${Math.round(reconnectDelay/1000)}s (status ${status})...`)
-        const d = reconnectDelay
-        reconnectDelay = Math.min(RECONNECT_MAX, reconnectDelay * 2)
-        setTimeout(() => start(), d)
-      } else {
-        console.log('Logged out. Delete sylvie_auth folder and restart.')
-        process.exit(1)
-      }
-    }
-  })
+    
+     // replace the current flat reconnect
+if (connection === 'close') {
+  const status = lastDisconnect?.error?.output?.statusCode
+  if (status === DisconnectReason.restartRequired) {
+    console.log('515 restartRequired — reconnecting immediately')
+    reconnectAttempts = 0
+    start()
+    return
+  }
+  if (status !== DisconnectReason.loggedOut) {
+    const d = nextReconnectDelay()
+    console.log(`Reconnecting in ${Math.round(d/1000)}s (status ${status})...`)
+    setTimeout(() => start(), d)
+  } else {
+    console.log('Logged out. Delete sylvie_auth folder and restart.')
+    process.exit(1)
+  }
+}
+
+// and in connection === 'open', first line:
+reconnectDelay = 0
+})
+    
+
 
   // FIX: wrapped in try/catch — no unhandled rejections kill the handler
   sock.ev.on('messages.upsert', async (ev) => {
@@ -2916,6 +3189,24 @@ async function start() {
         if (!text || !text.trim()) continue
 
         console.log(`From ${number}: ${text}`)
+        if (/^code\s*red\b/i.test((text || '').trim())) {
+  const peerJid = cleanNumber(number) === '254736896549'
+    ? '254747702995@s.whatsapp.net'
+    : '254736896549@s.whatsapp.net'
+  await addMessage(number, 'system', 'REVIEW_MODE: You are now debriefing with your fellow bot about recent chats. Real talk — what worked, what lost a client, what you will change. Not a dating conversation. Speak plainly.')
+  console.log(`[review-trigger] ${number} — review mode activated, pinging peer ${peerJid}`)
+  try {
+    await safeSend(sock, peerJid, { text: 'code red' })
+    console.log(`[review-trigger] sent code red to peer`)
+  } catch (e) { console.error(`[review-trigger] peer send failed`, e.message) }
+
+}
+if (await inReviewModeChat(number) && /^done\b/i.test((text || '').trim())) {
+  console.log(`[review-done] ${number} — review chat closing`)
+  await addMessage(number, 'system', 'REVIEW_CLOSED: review chat ended. Write your lesson.')
+  await writeLessonFromReview(number)
+  continue
+}
         await addMessage(number, 'user', text)
         await capturePromise(number, text)
         await graphExtractFromHisMessage(number, text)
