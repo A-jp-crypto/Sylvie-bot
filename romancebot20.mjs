@@ -3192,9 +3192,9 @@ reconnectDelay = 0
 
         console.log(`From ${number}: ${text}`)
        if (/^code\s*red\b/i.test((text || '').trim())) {
-  const peerJid = cleanNumber(number) === '254736896549'
-    ? '254747702995@s.whatsapp.net'
-    : '254736896549@s.whatsapp.net'
+  const peerJid = cleanNumber(number) === ''
+    ? '@s.whatsapp.net'
+    : '@s.whatsapp.net'
   await addMessage(number, 'system', 'REVIEW_MODE: You are now debriefing with your fellow bot about recent chats. Real talk — what worked, what lost a client, what you will change. Not a dating conversation. Speak plainly.')
   console.log(`[review-trigger] ${number} — review mode activated, pinging peer ${peerJid}`)
   try {
